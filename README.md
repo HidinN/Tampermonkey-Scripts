@@ -16,7 +16,10 @@ Mudae is a Discord gambling bot where you collect anime-themed cards. You can ge
 • A tools section that does simple, easy things like helping you format $remove, $removeall, to even more complicated stuff like $swap and $arrange
 
 • A settings tab which is mostly there for a simple ui scale editor in case it is either too small or too big for your screen
-• On mobile it roughly introduces a worse-than-native search function to imgur as they for some reason chose not to have it available on mobile
+• On mobile it roughly introduces a worse-than-native search function (found in settings and is off by default) to imgur as they for some reason decided not to have searching stuff up be a thing on mobile
+
+• Will probably break if there are any major changes to imgur again or if imgchest also decides to shake things up as it tries to only scan images in what it identifies as posts.
+• Only scans image formats supported by Mudae; should also format gifs correctly but that remains untested
 
 # Pixiv.pictures scripts (adding later)
 
