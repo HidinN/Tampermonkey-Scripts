@@ -1,0 +1,927 @@
+// ==UserScript==
+// @name         Mudae $ai Clipboard
+// @namespace    mudae-ai-mobile
+// @version      1.0.0
+// @description  Scans & archives images on Imgur albums (/a/), posts (/gallery/) and Imgchest posts (/p/), then builds copy-ready Mudae $ai commands (compact or spaced). Optional Imgur search helper + scalable UI. Desktop & mobile. No automation — you paste and send.
+// @match        https://imgur.com/*
+// @match        https://www.imgur.com/*
+// @match        https://m.imgur.com/*
+// @match        https://imgchest.com/*
+// @match        https://www.imgchest.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_setClipboard
+// @grant        GM_addValueChangeListener
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+(function () {
+'use strict';
+
+/* ---------------- environment ---------------- */
+const HOST = location.hostname;
+const IS_IMGUR = /(^|\.)imgur\.com$/.test(HOST) && HOST !== 'i.imgur.com';
+const IS_CHEST = /(^|\.)imgchest\.com$/.test(HOST);
+if (!IS_IMGUR && !IS_CHEST) return;
+
+/* scanner pages: imgur /a/<id> (incl. slug-ID) & /gallery/<slug> · imgchest /p/<id> */
+function scannerPage() {
+  const p = location.pathname;
+  if (IS_IMGUR) return /^\/a\/[A-Za-z0-9-]+(\/|$)/.test(p) || /^\/gallery\/[A-Za-z0-9-]+(\/|$)/.test(p);
+  if (IS_CHEST) return /^\/p\/[A-Za-z0-9]+(\/|$)/.test(p);
+  return false;
+}
+
+/* ---------------- helpers ---------------- */
+const norm = s => (s || '').replace(/[\u200b\u200c\ufeff]/g, '').trim();
+const esc  = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const gmGet = (k, d) => { try { const v = GM_getValue(k); return v === undefined ? d : v; } catch (e) { return d; } };
+const gmSet = (k, v) => { try { GM_setValue(k, v); } catch (e) {} };
+function copyText(t) {
+  try { if (typeof GM_setClipboard === 'function') { GM_setClipboard(t, 'text'); return; } } catch (e) {}
+  try { navigator.clipboard && navigator.clipboard.writeText(t).catch(() => {}); } catch (e) {}
+}
+/* CSP / Trusted-Types-safe HTML insertion */
+function setHTML(el, html) {
+  try { el.innerHTML = html; return; } catch (e) {}
+  try {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const nodes = [...doc.body.childNodes];
+    if (el.replaceChildren) el.replaceChildren(...nodes);
+    else { el.textContent = ''; nodes.forEach(n => el.appendChild(n)); }
+  } catch (e2) { try { el.textContent = ''; } catch (e3) {} }
+}
+
+/* ---------------- state ---------------- */
+const DEFAULTS = { mode: 'compact', perMsg: 10, maxChars: 1900, uiScale: 1, searchHelper: false };
+let settings   = Object.assign({}, DEFAULTS, gmGet('mai_settings', {}));
+let archive    = gmGet('mai_archive', []);
+let sel        = new Set(gmGet('mai_sel', []));
+let draft      = gmGet('mai_draft', { name: '', extra: '' });
+let scanPaused = !!gmGet('mai_paused', false);
+let nextIdx = 0, gridDirty = true, activeTab = 'images';
+const saveSettings = () => gmSet('mai_settings', settings);
+
+/* migrate legacy queue if present */
+(function () {
+  const old = gmGet('mai_links', []);
+  if (old && old.length && !archive.length) {
+    archive = old.map(c => ({
+      url: c.url, gif: !!c.gif, thumb: c.thumb || c.url, host: c.host || 'imgur',
+      id: (c.url.match(/i\.imgur\.com\/([A-Za-z0-9]{5,8})/) || [])[1] || null, ts: Date.now()
+    }));
+    sel = new Set(archive.map(a => a.url));
+    gmSet('mai_archive', archive); gmSet('mai_sel', [...sel]);
+  }
+  gmSet('mai_links', []);
+  const urls = new Set(archive.map(a => a.url));
+  sel = new Set([...sel].filter(u => urls.has(u)));
+})();
+
+let pTimer = null;
+function persist() {
+  clearTimeout(pTimer);
+  pTimer = setTimeout(() => { gmSet('mai_archive', archive); gmSet('mai_sel', [...sel]); }, 300);
+}
+window.addEventListener('pagehide', () => { gmSet('mai_archive', archive); gmSet('mai_sel', [...sel]); });
+
+/* ---------------- link logic ---------------- */
+function normalizeLink(raw) {
+  let s = String(raw || '').trim().replace(/[<>()"'\[\]]/g, '');
+  if (!s) return null;
+  s = s.split(/[?#]/)[0];
+  let m = s.match(/^https?:\/\/i\.imgur\.com\/([A-Za-z0-9]{5,8})(?:\.(png|jpe?g|gif|gifv|webp|apng|mp4))?$/i)
+       || s.match(/^https?:\/\/(?:www\.|m\.)?imgur\.com\/([A-Za-z0-9]{5,8})(?:\.(png|jpe?g|gif|gifv|webp|apng))?$/i);
+  if (m) {
+    let id = m[1], ext = (m[2] || '').toLowerCase();
+    if (ext === 'gifv' || ext === 'mp4') ext = 'gif';
+    if ((id.length === 8 || id.length === 6) && /[sbtmlh]$/.test(id)) id = id.slice(0, -1);
+    if (id.length !== 7 && id.length !== 5) return null;
+    return { url: 'https://i.imgur.com/' + id + (ext ? '.' + ext : ''), gif: ext === 'gif', host: 'imgur', id };
+  }
+  m = s.match(/^https?:\/\/cdn\.imgchest\.com\/files\/([A-Za-z0-9]+)\.(png|jpe?g|gif|webp)$/i);
+  if (m) { const ext = m[2].toLowerCase(); return { url: `https://cdn.imgchest.com/files/${m[1]}.${ext}`, gif: ext === 'gif', host: 'imgchest', id: null }; }
+  m = s.match(/^https?:\/\/(?:www\.)?imgchest\.com\/p\/([A-Za-z0-9]+)$/i);
+  if (m) return { url: `https://imgchest.com/p/${m[1]}`, gif: false, host: 'imgchest', id: null };
+  return null;
+}
+function parseLinks(text) {
+  const parts = String(text || '').split(/[\s$,;|]+/).filter(Boolean);
+  const ok = [], bad = [], seen = new Set();
+  for (const p of parts) {
+    if (!/^https?:\/\//i.test(p)) { bad.push({ raw: p, why: 'not a URL' }); continue; }
+    const n = normalizeLink(p);
+    if (!n) { bad.push({ raw: p, why: /imgur\.com\/(a|gallery|t)\//i.test(p) ? 'album/gallery — use direct links' : 'not a direct image link' }); continue; }
+    if (!seen.has(n.url)) { seen.add(n.url); ok.push(n); }
+  }
+  return { ok, bad };
+}
+function buildCommands(name, links, opt) {
+  const sep  = opt.mode === 'spaced' ? ' $ ' : '$';
+  const head = opt.mode === 'spaced' ? `$ai ${name} $ ` : `$ai ${name}$`;
+  const len  = arr => head.length + arr.join(sep).length;
+  const cmds = []; let cur = [];
+  for (const l of links) {
+    const trial = cur.concat(l.url);
+    if (cur.length && (trial.length > opt.perMsg || len(trial) > opt.maxChars)) { cmds.push(head + cur.join(sep)); cur = [l.url]; }
+    else cur = trial;
+  }
+  if (cur.length) cmds.push(head + cur.join(sep));
+  return cmds;
+}
+
+/* ---------------- scanners ---------------- */
+/* IMGUR — unchanged, do not touch */
+function scanImgur() {
+  const map = new Map();
+  const push = (id, ext, gif, thumb) => {
+    if (!id) return;
+    if ((id.length === 8 || id.length === 6) && /[sbtmlh]$/.test(id)) id = id.slice(0, -1); // thumb suffix -> original
+    if (id.length !== 7 && id.length !== 5) return;
+    if (ext === 'gifv' || ext === 'mp4') { ext = 'gif'; gif = true; }
+    const url = 'https://i.imgur.com/' + id + (ext ? '.' + ext : '');
+    const prev = map.get(id);
+    if (!prev || (gif && !prev.gif)) map.set(id, { url, gif: gif || ext === 'gif', thumb: thumb || url, host: 'imgur', id });
+  };
+  document.querySelectorAll('img').forEach(img => {
+    const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+    if (/_d\./i.test(src)) return; // default avatars
+    const m = src.match(/i\.imgur\.com\/([A-Za-z0-9]{5,8})(?:\.(png|jpe?g|gif|gifv|webp|apng))?/i);
+    if (!m) return;
+    const r = img.getBoundingClientRect();
+    const size = (r.width || r.height) ? Math.max(r.width, r.height) : Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
+    if (size < 220) return; // skips avatars / recommendation thumbnails
+    push(m[1], (m[2] || '').toLowerCase(), false, src.split(/[?#]/)[0]);
+  });
+  document.querySelectorAll('video').forEach(v => {
+    const r = v.getBoundingClientRect();
+    if (Math.max(r.width, r.height) < 220) return;
+    const m = (v.poster || '').match(/i\.imgur\.com\/([A-Za-z0-9]{5,8})/i);
+    const mp4 = !!v.querySelector('source[src*=".mp4"],source[type="video/mp4"]') || /\.mp4/i.test(v.src || '');
+    if (m) push(m[1], mp4 ? 'gif' : '', mp4, v.poster);
+  });
+  if (/^\/(a|gallery|t)\//.test(location.pathname) || /^\/[A-Za-z0-9]{5,8}\/?$/.test(location.pathname)) {
+    const og = document.querySelector('meta[property="og:image"],meta[name="twitter:image"]');
+    if (og) { const m = (og.content || '').match(/i\.imgur\.com\/([A-Za-z0-9]{5,8})(?:\.(png|jpe?g|gif|webp))?/i); if (m) push(m[1], (m[2] || '').toLowerCase(), false, ''); }
+  }
+  return [...map.values()];
+}
+/* IMGCHEST — scoped to post container + junk filters */
+function scanImgchest() {
+  const map = new Map();
+  const here = location.pathname.replace(/\/+$/, '');
+  const scopeSels = ['#image-list', '.image-list', '[class*="image-list"]', '[id*="image-list"]',
+                     '.post-images', '[class*="post-image"]', '#post-content', '.post-content', '[class*="post-content"]'];
+  let scope = null;
+  for (const s of scopeSels) {
+    try {
+      const el = document.querySelector(s);
+      if (el && el.querySelector('img[src*="cdn.imgchest.com/files"],img[data-src*="cdn.imgchest.com/files"],img[srcset*="cdn.imgchest.com/files"]')) { scope = el; break; }
+    } catch (e) {}
+  }
+  const junk = /(avatar|icon|logo|emoji|badge|sidebar|recommend|related|comment|profile|banner|promo|advert)/;
+  const badAncestor = img => {
+    for (let el = img; el && el !== document.body; el = el.parentElement) {
+      const tag = el.tagName;
+      if (tag === 'HEADER' || tag === 'NAV' || tag === 'FOOTER' || tag === 'ASIDE') return true;
+      if (junk.test(String(el.className || '').toLowerCase())) return true;
+      if (tag === 'A') {
+        const m = (el.getAttribute('href') || '').match(/^(?:https?:\/\/(?:www\.)?imgchest\.com)?(\/p\/[A-Za-z0-9]+)/);
+        if (m && m[1].replace(/\/+$/, '') !== here) return true;
+      }
+    }
+    return false;
+  };
+  (scope || document).querySelectorAll('img').forEach(img => {
+    if (badAncestor(img)) return;
+    const r = img.getBoundingClientRect();
+    const size = (r.width || r.height) ? Math.max(r.width, r.height) : Math.max(img.naturalWidth || 0, img.naturalHeight || 0);
+    if (size < 220) return;
+    for (const s of [img.currentSrc, img.src, img.getAttribute('data-src'), img.getAttribute('data-original')]) {
+      if (!s) continue;
+      const m = s.match(/https?:\/\/cdn\.imgchest\.com\/files\/[A-Za-z0-9]+\.(?:png|jpe?g|gif|webp)/i);
+      if (m) {
+        const url = m[0].split(/[?#]/)[0];
+        if (!map.has(url)) map.set(url, { url, gif: /\.gif$/i.test(url), thumb: url, host: 'imgchest', id: null });
+      }
+    }
+  });
+  return [...map.values()];
+}
+
+/* ---------------- archive merge ---------------- */
+let ui = null, hostEl = null, sh = null;
+function mergeItems(items) {
+  let changed = false;
+  const byId = new Map(), byUrl = new Map();
+  archive.forEach(a => { byUrl.set(a.url, a); if (a.id) byId.set(a.id, a); });
+  for (const it of items) {
+    const ex = (it.id && byId.get(it.id)) || byUrl.get(it.url);
+    if (ex) {
+      if (it.gif && !ex.gif) {
+        sel.delete(ex.url);
+        ex.url = it.url; ex.gif = true; if (it.thumb) ex.thumb = it.thumb;
+        sel.add(ex.url); byUrl.set(ex.url, ex);
+        changed = true;
+      }
+      continue;
+    }
+    const item = { url: it.url, gif: !!it.gif, thumb: it.thumb || it.url, host: it.host, id: it.id || null, ts: Date.now() };
+    archive.push(item); sel.add(item.url);
+    byUrl.set(item.url, item); if (item.id) byId.set(item.id, item);
+    changed = true;
+  }
+  if (archive.length > 500) { archive.splice(0, archive.length - 500).forEach(d => sel.delete(d.url)); changed = true; }
+  if (changed) { persist(); if (ui) { ui.updateCounts(); ui.renderIfVisible(); ui.refreshBuild(); } }
+}
+function scanIntoArchive() { mergeItems(IS_IMGUR ? scanImgur() : scanImgchest()); }
+
+/* ---------------- UI ---------------- */
+const CSS_TEXT = `
+:host{all:initial;display:block}
+*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-tap-highlight-color:transparent}
+.fab{position:fixed;right:14px;bottom:calc(env(safe-area-inset-bottom,0px) + 24px);width:56px;height:56px;border-radius:18px;border:none;background:linear-gradient(135deg,#7ce8bb,#3ecf94);box-shadow:0 6px 20px rgba(46,207,148,.35);z-index:2147483000;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:width .2s,height .2s,opacity .2s;zoom:var(--uiScale,1)}
+.fab.mini{width:20px;height:20px;border-radius:50%;opacity:.4}
+.fab.mini svg,.fab.mini .badge{display:none}
+.fab .ic-search{display:none}
+.fab.searchmode .ic-clip{display:none}
+.fab.searchmode .ic-search{display:block}
+.badge{position:absolute;top:-6px;right:-6px;min-width:20px;height:20px;padding:0 5px;border-radius:10px;background:#0d1512;color:#7ce8bb;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;border:2px solid #161a18}
+.backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);backdrop-filter:blur(2px);opacity:0;pointer-events:none;transition:opacity .25s;z-index:2147483001}
+.backdrop.open{opacity:1;pointer-events:auto}
+.sheet{position:fixed;left:0;right:0;bottom:0;max-height:82vh;max-height:min(82dvh,700px);background:#161a18;color:#e6eae8;border-radius:20px 20px 0 0;transform:translateY(105%);visibility:hidden;pointer-events:none;transition:transform .28s cubic-bezier(.32,.72,.28,1),visibility 0s linear .28s;z-index:2147483002;display:flex;flex-direction:column;box-shadow:0 -8px 40px rgba(0,0,0,.5);padding-bottom:env(safe-area-inset-bottom,0px)}
+.sheet.open{transform:translateY(0);visibility:visible;pointer-events:auto;transition:transform .28s cubic-bezier(.32,.72,.28,1),visibility 0s}
+.head{display:flex;align-items:center;gap:10px;padding:14px 16px 10px}
+.title{font-size:16px;font-weight:800;color:#f2f5f3}
+.sub{font-size:11px;color:#93a09a;margin-top:2px}
+.x{margin-left:auto;width:34px;height:34px;border-radius:10px;background:#222826;border:none;color:#93a09a;font-size:15px;cursor:pointer;flex:none}
+.tabs{display:flex;gap:6px;padding:0 16px 10px}
+.tab{flex:1;padding:9px 0;border-radius:10px;background:#222826;color:#93a09a;border:none;font-size:13px;font-weight:700;cursor:pointer}
+.tab[hidden]{display:none}
+.tab.on{background:#57d9a3;color:#06281c}
+.body{overflow-y:auto;padding:0 16px 16px;-webkit-overflow-scrolling:touch}
+.pane{display:none}.pane.on{display:block}
+.lbl{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#93a09a;margin:14px 0 6px}
+.inp,textarea{width:100%;background:#222826;border:1px solid #3a4440;border-radius:12px;color:#f2f5f3;font-size:16px;padding:11px 12px;outline:none}
+.inp:focus,textarea:focus{border-color:#57d9a3}
+textarea{min-height:90px;resize:vertical;font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;line-height:1.5}
+@supports(-webkit-touch-callout:none){textarea{font-size:16px}}
+.row{display:flex;gap:8px;align-items:center}
+.toolbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.toolbar .btn.sm{padding:0 10px}
+.seg{display:flex;background:#222826;border-radius:12px;padding:3px;gap:3px}
+.seg button{flex:1;border:none;background:transparent;color:#93a09a;padding:9px 4px;border-radius:9px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap}
+.seg button.on{background:#57d9a3;color:#06281c}
+.step{flex:1;display:flex;align-items:center;background:#222826;border-radius:12px;padding:3px}
+.step button{width:38px;height:38px;border:none;border-radius:9px;background:#2c3431;color:#f2f5f3;font-size:18px;font-weight:700;cursor:pointer;flex:none}
+.step .val{flex:1;text-align:center}
+.step .val b{font-size:15px;display:block;color:#f2f5f3}
+.step .val small{font-size:9.5px;color:#93a09a;text-transform:uppercase;letter-spacing:.05em}
+.check{display:flex;align-items:center;gap:10px;font-size:13px;color:#e6eae8;margin-top:6px;line-height:1.4}
+.check input{width:20px;height:20px;accent-color:#57d9a3;flex:none}
+.btn{min-height:46px;border-radius:12px;font-weight:800;font-size:14px;border:none;width:100%;cursor:pointer}
+.btn.pri{background:#57d9a3;color:#06281c}
+.btn.line{background:transparent;border:1.5px solid #57d9a3;color:#57d9a3}
+.btn.ghost{background:#222826;color:#e6eae8}
+.btn.dan{background:#f23f43;color:#fff}
+.btn:disabled{opacity:.45}
+.btn.sm{min-height:38px;font-size:12px;padding:0 12px;width:auto}
+.icobtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.icobtn svg{flex:none;opacity:.85}
+.scanbtn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:46px;margin-top:8px;border-radius:12px;border:1px solid #3a4440;background:#222826;color:#e6eae8;font-size:13.5px;font-weight:800;cursor:pointer;transition:background .2s,border-color .2s,color .2s}
+.scanbtn svg{flex:none}
+.scanbtn.paused{background:rgba(240,178,50,.14);border-color:#f0b232;color:#f0b232}
+.quick{margin-top:12px;padding:10px;background:#1b201e;border:1px solid #2c3431;border-radius:14px}
+.quick .btn{font-size:12px}
+.qmeta{font-size:11px;color:#93a09a;margin-top:7px;line-height:1.4}
+.preview{background:#0d1110;border:1px solid #3a4440;border-radius:12px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:1.55;word-break:break-all;max-height:120px;overflow:auto;color:#b8c2bd;white-space:pre-wrap}
+.meta{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.pill{font-size:11px;background:#222826;border-radius:8px;padding:4px 8px;color:#93a09a}
+.pill.warn{background:rgba(240,178,50,.15);color:#f0b232}
+.pill.err{background:rgba(242,63,67,.15);color:#f23f43}
+.scanline{font-size:12px;color:#93a09a;margin-top:4px}
+.pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:#57d9a3;margin-right:6px;animation:pl 1.6s infinite}
+.pdot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#f0b232;margin-right:6px}
+@keyframes pl{0%,100%{opacity:1}50%{opacity:.25}}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+.grid .hint{grid-column:1/-1}
+.cell{position:relative;aspect-ratio:1;border-radius:12px;overflow:hidden;border:2px solid transparent;background:#222826;cursor:pointer}
+.cell img{width:100%;height:100%;object-fit:cover;display:block}
+.cell.on{border-color:#57d9a3}
+.tick{position:absolute;top:5px;left:5px;width:22px;height:22px;border-radius:50%;background:rgba(0,0,0,.55);color:transparent;display:flex;align-items:center;justify-content:center;font-size:13px;border:1.5px solid rgba(255,255,255,.6)}
+.cell.on .tick{background:#57d9a3;color:#06281c;border-color:#57d9a3}
+.del{position:absolute;top:5px;right:5px;width:22px;height:22px;border-radius:50%;background:rgba(0,0,0,.6);color:#e6eae8;border:none;font-size:11px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.gif{position:absolute;bottom:5px;left:5px;font-size:9px;font-weight:800;background:rgba(0,0,0,.7);color:#f0b232;padding:2px 6px;border-radius:6px}
+.pickgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;max-height:170px;overflow:auto;margin-top:6px}
+.pickgrid .hint{grid-column:1/-1}
+.pick{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;border:2px solid transparent;background:#222826;cursor:pointer}
+.pick img{width:100%;height:100%;object-fit:cover;display:block}
+.pick.on{border-color:#57d9a3}
+.pnum{position:absolute;top:4px;left:4px;min-width:20px;height:20px;padding:0 4px;border-radius:10px;background:rgba(0,0,0,.6);color:#e6eae8;font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center}
+.pick.on .pnum{background:#57d9a3;color:#06281c}
+.hint{font-size:11.5px;color:#93a09a;line-height:1.5;margin-top:8px}
+.toast{position:fixed;top:calc(env(safe-area-inset-top,0px) + 14px);left:50%;transform:translateX(-50%) translateY(-8px);background:#0d1110;color:#f2f5f3;border:1px solid #3a4440;padding:10px 16px;border-radius:12px;font-size:13px;font-weight:600;opacity:0;transition:.25s;z-index:2147483005;pointer-events:none;max-width:86vw;text-align:center;zoom:var(--uiScale,1)}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.btn:focus-visible,.tab:focus-visible,.scanbtn:focus-visible,.x:focus-visible,.seg button:focus-visible,.step button:focus-visible,.fab:focus-visible{outline:2px solid #57d9a3;outline-offset:2px}
+@media(min-width:700px){
+.sheet{left:auto;right:20px;bottom:96px;width:460px;border-radius:20px;max-height:min(78vh,700px);transform:translateY(calc(105% + 110px));zoom:var(--uiScale,1)}
+.sheet.open{transform:translateY(0)}
+.grid{grid-template-columns:repeat(4,1fr)}
+.pickgrid{grid-template-columns:repeat(5,1fr)}
+.preview{max-height:170px}
+textarea{min-height:110px}
+.body{scrollbar-width:thin;scrollbar-color:#3a4440 transparent}
+.body::-webkit-scrollbar{width:10px}
+.body::-webkit-scrollbar-thumb{background:#3a4440;border-radius:5px;border:2px solid #161a18}
+.body::-webkit-scrollbar-track{background:transparent}
+}
+@media(hover:hover){
+.fab{transition:width .2s,height .2s,opacity .2s,transform .15s,box-shadow .15s}
+.fab:hover{transform:translateY(-2px);box-shadow:0 10px 26px rgba(46,207,148,.45)}
+.fab.mini:hover{transform:none}
+.btn:not(:disabled):hover{filter:brightness(1.08)}
+.btn.ghost:not(:disabled):hover{background:#2c3431;filter:none}
+.tab:hover{filter:brightness(1.12)}
+.scanbtn:hover{border-color:#57d9a3}
+.scanbtn.paused:hover{border-color:#f0b232;filter:brightness(1.05)}
+.cell:hover{border-color:#3a4440}
+.cell.on:hover{border-color:#57d9a3}
+.pick:hover{border-color:#3a4440}
+.pick.on:hover{border-color:#57d9a3}
+.x:hover{background:#2c3431;color:#e6eae8}
+.seg button:hover{color:#e6eae8}
+.seg button.on:hover{color:#06281c}
+.step button:hover{background:#3a4440}
+.del:hover{background:rgba(242,63,67,.8)}
+}
+`;
+
+const IC_IMAGES = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>';
+const IC_NAME = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><path d="M7 7h.01"/></svg>';
+
+const MARKUP = `
+<button class="fab" id="fab">
+  <svg class="ic-clip" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#06281c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+  <svg class="ic-search" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#06281c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+  <span class="badge" id="fabBadge" hidden>0</span>
+</button>
+<div class="backdrop" id="backdrop"></div>
+<div class="sheet" id="sheet">
+  <div class="head">
+    <div><div class="title">Mudae Clipboard</div><div class="sub" id="headSub"></div></div>
+    <button class="x" id="closeBtn">✕</button>
+  </div>
+  <div class="tabs">
+    <button class="tab" data-tab="images">Images</button>
+    <button class="tab" data-tab="build">Build</button>
+    <button class="tab" data-tab="tools">Tools</button>
+    <button class="tab" data-tab="search" id="searchTabBtn" hidden>Search</button>
+    <button class="tab" data-tab="settings">⚙</button>
+  </div>
+  <div class="body">
+    <div class="pane" id="pane-images">
+      <div class="scanline" id="scanLine"></div>
+      <button class="scanbtn" id="pauseBtn"></button>
+      <div class="toolbar" style="margin-top:10px">
+        <button class="btn ghost sm" id="selAll">All</button>
+        <button class="btn ghost sm" id="selNone">None</button>
+        <button class="btn ghost sm" id="rescan">↻ Rescan</button>
+        <button class="btn ghost sm icobtn" id="clearArch" title="Clear all archived images">${IC_IMAGES}<span>Clear Images</span></button>
+        <button class="btn ghost sm icobtn" id="clearName" title="Clear the character name">${IC_NAME}<span>Clear Name</span></button>
+      </div>
+      <div class="quick">
+        <input class="inp" id="qName" placeholder="Character name" autocomplete="off">
+        <div class="row" style="margin-top:8px">
+          <button class="btn pri" id="qCompact">⧉ Compact $ai</button>
+          <button class="btn line" id="qSpaced">⧉ Spaced $ai</button>
+          <button class="btn ghost" id="qLinks">⧉ Links</button>
+        </div>
+        <div class="qmeta" id="qMeta"></div>
+      </div>
+      <div class="grid" id="grid"></div>
+      <div class="hint">Tap a tile to select/deselect · ✕ deletes it. Duplicates merge automatically, and archived images stay even after the page unloads them.</div>
+    </div>
+    <div class="pane" id="pane-build">
+      <div class="lbl">Character</div>
+      <input class="inp" id="charName" placeholder="e.g. Hatsune Miku" autocomplete="off">
+      <div class="lbl">Extra links (optional)</div>
+      <textarea id="extraLinks" placeholder="Paste more imgur / imgchest links — spaces, new lines or $ separated"></textarea>
+      <div class="lbl">Syntax</div>
+      <div class="seg" id="modeSeg">
+        <button data-mode="compact">$ai name$link$link</button>
+        <button data-mode="spaced">$ai name $ link $ link</button>
+      </div>
+      <div class="lbl">Batch size</div>
+      <div class="row">
+        <div class="step"><button data-d="-1">−</button><div class="val"><b id="perMsgVal">10</b><small>links / message</small></div><button data-d="1">+</button></div>
+      </div>
+      <div class="lbl">Preview</div>
+      <div class="preview" id="preview">—</div>
+      <div class="meta" id="meta"></div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn pri" id="copyAll">Copy all</button>
+        <button class="btn line" id="copyNext">Next 1/1</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn ghost sm" id="copyLinks">Copy links only</button>
+        <button class="btn ghost sm" id="clearExtra">Clear extra</button>
+      </div>
+      <div class="hint">Nothing is sent for you. “Next” copies one message at a time — paste it in Discord, send, tap Next again. “Copy all” copies every batch separated by line breaks (for reference / manual splitting).</div>
+    </div>
+    <div class="pane" id="pane-tools">
+      <div class="lbl">Operation</div>
+      <div class="seg" id="opSeg">
+        <button data-op="remove" class="on">remove</button><button data-op="removeall">removeall</button><button data-op="swap">swap</button><button data-op="arrange">arrange</button>
+      </div>
+      <div class="lbl">Character</div>
+      <input class="inp" id="tName" placeholder="Character name" autocomplete="off">
+      <div id="tPosWrap"><div class="lbl" id="tPosLbl">Position (1–100)</div><input class="inp" id="tPos" placeholder="e.g. 3"></div>
+      <div id="tLinkWrap" hidden><div class="lbl">New image link (or pick below)</div><input class="inp" id="tLink" placeholder="https://i.imgur.com/….png"></div>
+      <div id="tPickWrap" hidden>
+        <div class="lbl">Pick from selected images <span id="tPickCount"></span></div>
+        <div class="pickgrid" id="tPickGrid"></div>
+        <div class="hint">Tap to queue a replacement (numbered in order); tap again to remove. Enter one position per picked image, then use Next to paste swaps one at a time. Picking clears the manual link.</div>
+      </div>
+      <div id="tOrderWrap" hidden><div class="lbl">New order (current positions)</div><input class="inp" id="tOrder" placeholder="e.g. 3 1 2 5 4"></div>
+      <div class="lbl">Command</div>
+      <div class="preview" id="tPreview">—</div>
+      <div class="row" style="margin-top:12px" id="tCopyRow"><button class="btn pri" id="tCopy">Copy command</button></div>
+      <div class="row" style="margin-top:12px" id="tSwapRow" hidden>
+        <button class="btn pri" id="tSwapAll">Copy all</button>
+        <button class="btn line" id="tSwapNext">Next 1/1</button>
+      </div>
+      <div class="hint">removeall deletes every custom image of the character — there is no undo.</div>
+    </div>
+    <div class="pane" id="pane-search">
+      <div class="lbl">Go to</div>
+      <div class="seg" id="searchMode">
+        <button data-sm="tag" class="on">Tag</button>
+        <button data-sm="user">User</button>
+        <button data-sm="album">Album</button>
+        <button data-sm="gallery">Post</button>
+      </div>
+      <div class="lbl">Query</div>
+      <input class="inp" id="searchInput" placeholder="e.g. mudaebot" autocomplete="off">
+      <div class="row" style="margin-top:12px"><button class="btn pri" id="searchGo">Open ↗</button></div>
+      <div class="hint">Tag → imgur.com/t/… · User → /user/… · Album → /a/… · Post → /gallery/… . Paste a full Imgur URL to open it directly. (Imgur’s own search is mostly tag aggregation, so Tag mode is the closest equivalent.)</div>
+    </div>
+    <div class="pane" id="pane-settings">
+      <div class="lbl">Interface scale</div>
+      <div class="row">
+        <div class="step"><button data-scale="-1">−</button><div class="val"><b id="scaleVal">×1.0</b><small>ui size</small></div><button data-scale="1">+</button></div>
+      </div>
+      <div class="hint">Enlarges the button & panel — useful on high-resolution screens or when a page is zoomed out. The narrow bottom-sheet layout keeps its full width.</div>
+      <div class="lbl">Imgur search helper</div>
+      <label class="check"><input type="checkbox" id="searchToggle"> Show a Search tab & the button on all Imgur pages</label>
+      <div class="hint">Off by default. Turn off again if Imgur ever ships native search. Scanning still only runs on album / post / gallery pages.</div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+`;
+
+function buildUI() {
+  hostEl = document.createElement('div');
+  hostEl.id = 'mai-host';
+  sh = hostEl.attachShadow({ mode: 'open' });
+  /* CSP-proof styling: constructable stylesheet (not an inline <style>) */
+  try {
+    const cs = new CSSStyleSheet();
+    cs.replaceSync(CSS_TEXT);
+    sh.adoptedStyleSheets = [cs];
+  } catch (e) {
+    const st = document.createElement('style'); st.textContent = CSS_TEXT; sh.appendChild(st);
+  }
+  setHTML(sh, MARKUP);
+
+  const $ = id => sh.getElementById(id);
+  const fab = $('fab'), sheet = $('sheet'), backdrop = $('backdrop');
+  let toastTimer = null;
+  function toast(msg) {
+    const t = $('toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
+  }
+  function updateCounts() {
+    const b = $('fabBadge');
+    b.hidden = !archive.length;
+    b.textContent = archive.length > 99 ? '99+' : archive.length;
+    $('headSub').textContent = `${archive.length} archived · ${sel.size} selected`;
+  }
+  function sheetOpen() { return sheet.classList.contains('open'); }
+  function renderIfVisible() {
+    if (sheetOpen() && activeTab === 'images') renderGrid(); else gridDirty = true;
+  }
+  function renderGrid() {
+    gridDirty = false;
+    setHTML($('grid'), archive.length ? archive.map((a, i) =>
+      `<div class="cell${sel.has(a.url) ? ' on' : ''}" data-i="${i}"><img src="${esc(a.thumb || a.url)}" loading="lazy" alt=""><span class="tick">✓</span><button class="del" data-del="${i}">✕</button>${a.gif ? '<span class="gif">GIF</span>' : ''}</div>`
+    ).join('') : '<div class="hint">Nothing archived yet — scroll through the album to collect images.</div>');
+  }
+  function switchTab(name) {
+    activeTab = name;
+    sh.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.tab === name));
+    ['images', 'build', 'tools', 'search', 'settings'].forEach(p => $('pane-' + p).classList.toggle('on', p === name));
+    if (name === 'images' && gridDirty) renderGrid();
+    if (name === 'build') refreshBuild(false);
+    if (name === 'tools') { if (!$('tName').value) $('tName').value = $('charName').value; refreshTools(); }
+  }
+  sh.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
+
+  function applyScale() {
+    hostEl.style.setProperty('--uiScale', settings.uiScale);
+    $('scaleVal').textContent = '×' + Number(settings.uiScale).toFixed(1);
+  }
+  function refreshSearchTab() {
+    const on = IS_IMGUR && settings.searchHelper;
+    $('searchTabBtn').hidden = !on;
+    if (!on && activeTab === 'search') switchTab('images');
+  }
+
+  /* open / close + long-press to shrink FAB */
+  let lpTimer = null, lpFired = false;
+  fab.addEventListener('pointerdown', () => { lpFired = false; lpTimer = setTimeout(() => { lpFired = true; fab.classList.toggle('mini'); }, 600); });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => fab.addEventListener(ev, () => clearTimeout(lpTimer)));
+  fab.addEventListener('click', () => {
+    if (lpFired) { lpFired = false; return; }
+    if (fab.classList.contains('mini')) { fab.classList.remove('mini'); return; }
+    sheet.classList.add('open'); backdrop.classList.add('open');
+    if (!scanPaused && scannerPage()) scanIntoArchive();
+    renderIfVisible(); updateCounts();
+  });
+  backdrop.addEventListener('click', closeSheet);
+  $('closeBtn').addEventListener('click', closeSheet);
+  function closeSheet() { sheet.classList.remove('open'); backdrop.classList.remove('open'); }
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+
+  /* ---------------- images tab ---------------- */
+  const IC_PAUSE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4.5" height="16" rx="1.5"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.5"/></svg>';
+  const IC_PLAY  = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.86l11-6.86a1 1 0 0 0 0-1.72l-11-6.86A1 1 0 0 0 8 5.14z"/></svg>';
+  function updateScanUI() {
+    const onScanner = scannerPage();
+    fab.classList.toggle('searchmode', !onScanner);
+    const b = $('pauseBtn');
+    b.style.display = onScanner ? '' : 'none';
+    b.classList.toggle('paused', scanPaused);
+    setHTML(b, (scanPaused ? IC_PLAY : IC_PAUSE) + '<span>' + (scanPaused ? 'Resume scanning' : 'Pause scanning') + '</span>');
+    setHTML($('scanLine'), !onScanner
+      ? '<span class="pdot" style="background:#93a09a"></span>Browsing mode — open an album or post to collect'
+      : scanPaused
+        ? '<span class="pdot"></span>Scanning paused — nothing new will be archived'
+        : '<span class="pulse"></span>Auto-collecting while you scroll');
+  }
+  $('pauseBtn').addEventListener('click', () => {
+    scanPaused = !scanPaused;
+    gmSet('mai_paused', scanPaused);
+    updateScanUI();
+    toast(scanPaused ? 'Scanning paused — archive stays as-is' : 'Scanning resumed');
+    if (!scanPaused && scannerPage()) scanIntoArchive();
+  });
+  $('grid').addEventListener('click', e => {
+    const del = e.target.closest('.del');
+    if (del) {
+      const it = archive[+del.dataset.del];
+      if (it) { sel.delete(it.url); archive.splice(+del.dataset.del, 1); persist(); updateCounts(); renderGrid(); refreshBuild(); }
+      return;
+    }
+    const c = e.target.closest('.cell'); if (!c) return;
+    const it = archive[+c.dataset.i]; if (!it) return;
+    sel.has(it.url) ? sel.delete(it.url) : sel.add(it.url);
+    c.classList.toggle('on');
+    persist(); updateCounts(); refreshBuild();
+  });
+  $('selAll').addEventListener('click', () => { sel = new Set(archive.map(a => a.url)); persist(); updateCounts(); renderGrid(); refreshBuild(); });
+  $('selNone').addEventListener('click', () => { sel = new Set(); persist(); updateCounts(); renderGrid(); refreshBuild(); });
+  $('rescan').addEventListener('click', () => {
+    if (!scannerPage()) return toast('Open an album or post to scan');
+    scanIntoArchive(); toast('Rescanned');
+  });
+  $('clearArch').addEventListener('click', () => {
+    archive = []; sel = new Set();
+    persist(); updateCounts(); renderGrid(); refreshBuild();
+    toast('Images cleared');
+  });
+  let nameArm = null;
+  function setNameArmUI(armed) {
+    const b = $('clearName');
+    b.classList.toggle('dan', armed);
+    b.classList.toggle('ghost', !armed);
+    setHTML(b, IC_NAME + '<span>' + (armed ? 'Sure?' : 'Clear Name') + '</span>');
+  }
+  $('clearName').addEventListener('click', () => {
+    if (!nameArm) {
+      setNameArmUI(true);
+      nameArm = setTimeout(() => { nameArm = null; setNameArmUI(false); }, 4000);
+      return;
+    }
+    clearTimeout(nameArm); nameArm = null; setNameArmUI(false);
+    qName.value = ''; charName.value = ''; draft.name = '';
+    gmSet('mai_draft', { name: '', extra: extraLinks.value });
+    refreshBuild();
+    toast('Name cleared');
+  });
+
+  /* ---------------- build tab ---------------- */
+  const charName = $('charName'), extraLinks = $('extraLinks'), qName = $('qName');
+  charName.value = draft.name || ''; extraLinks.value = draft.extra || ''; qName.value = draft.name || '';
+  $('perMsgVal').textContent = settings.perMsg;
+
+  function currentBuild() {
+    const name = norm(charName.value);
+    const items = archive.filter(a => sel.has(a.url));
+    const { ok: extra, bad } = parseLinks(extraLinks.value);
+    const seen = new Set(), links = [];
+    for (const it of items) if (!seen.has(it.url)) { seen.add(it.url); links.push({ url: it.url, gif: it.gif }); }
+    for (const l of extra)  if (!seen.has(l.url)) { seen.add(l.url); links.push(l); }
+    const cmds = (name && !name.includes('$') && links.length) ? buildCommands(name, links, settings) : [];
+    return { name, links, bad, cmds, selected: items.length };
+  }
+  function pill(txt, cls) {
+    const s = document.createElement('span');
+    s.className = 'pill' + (cls ? ' ' + cls : ''); s.textContent = txt;
+    $('meta').appendChild(s);
+  }
+  function updateNextLabel(n) {
+    $('copyNext').textContent = n ? `Next ${Math.min(nextIdx + 1, n)}/${n}` : 'Next';
+    $('qCompact').textContent = n > 1 ? `⧉ Compact ${Math.min(nextIdx + 1, n)}/${n}` : '⧉ Compact $ai';
+    $('qSpaced').textContent  = n > 1 ? `⧉ Spaced ${Math.min(nextIdx + 1, n)}/${n}`  : '⧉ Spaced $ai';
+  }
+  function refreshBuild(reset = true) {
+    const { links, bad, cmds, selected } = currentBuild();
+    if (reset) nextIdx = 0;
+    $('preview').textContent = cmds.length ? cmds[0] + (cmds.length > 1 ? `\n… +${cmds.length - 1} more message(s)` : '') : 'Select images (or paste links) and enter a character name.';
+    $('meta').innerHTML = '';
+    pill(`${selected} selected`); pill(`${links.length} links`); pill(`${cmds.length} message(s)`);
+    if (cmds.length) pill(`${cmds[0].length}/2000 chars`);
+    const gifs = links.filter(l => l.gif).length;
+    if (gifs) pill(`${gifs} GIF${gifs > 1 ? 's' : ''}`, gifs > 12 ? 'warn' : '');
+    if (gifs > 12) pill('GIFs: 12 max per character', 'warn');
+    if (links.length > 100) pill('100 images max per character', 'warn');
+    bad.slice(0, 3).forEach(b => pill('skipped: ' + (b.raw.length > 34 ? b.raw.slice(0, 34) + '…' : b.raw), 'err'));
+    if (bad.length > 3) pill(`+${bad.length - 3} more skipped`, 'err');
+    $('copyAll').disabled = !cmds.length;
+    $('copyNext').disabled = !cmds.length;
+    $('qCompact').disabled = !links.length;
+    $('qSpaced').disabled = !links.length;
+    $('qLinks').disabled = !links.length;
+    $('qMeta').textContent = links.length
+      ? `${links.length} links → ${cmds.length || '?'} message(s)${cmds.length > 1 ? ' · tap again for the next batch' : ''}`
+      : 'Select images below to enable quick copy.';
+    updateNextLabel(cmds.length);
+  }
+  let draftTimer = null;
+  const saveDraft = () => { clearTimeout(draftTimer); draftTimer = setTimeout(() => gmSet('mai_draft', { name: charName.value, extra: extraLinks.value }), 400); };
+  charName.addEventListener('input', () => { qName.value = charName.value; refreshBuild(); saveDraft(); });
+  qName.addEventListener('input', () => { charName.value = qName.value; refreshBuild(); saveDraft(); });
+  extraLinks.addEventListener('input', () => { refreshBuild(); saveDraft(); });
+  $('modeSeg').querySelectorAll('button').forEach(b => {
+    b.classList.toggle('on', b.dataset.mode === settings.mode);
+    b.addEventListener('click', () => {
+      settings.mode = b.dataset.mode; saveSettings();
+      $('modeSeg').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+      refreshBuild(); refreshTools();
+    });
+  });
+  sh.querySelectorAll('.step button[data-d]').forEach(b => b.addEventListener('click', () => {
+    settings.perMsg = Math.min(30, Math.max(1, settings.perMsg + (+b.dataset.d)));
+    saveSettings(); $('perMsgVal').textContent = settings.perMsg; refreshBuild();
+  }));
+  $('copyAll').addEventListener('click', () => {
+    const { cmds } = currentBuild(); if (!cmds.length) return;
+    copyText(cmds.join('\n')); toast(`${cmds.length} batch(es) copied ✔`);
+  });
+  $('copyNext').addEventListener('click', () => {
+    const { cmds } = currentBuild(); if (!cmds.length) return;
+    const i = nextIdx % cmds.length;
+    copyText(cmds[i]);
+    toast(`Batch ${i + 1}/${cmds.length} copied — paste it in Discord ✔`);
+    nextIdx = (i + 1) % cmds.length;
+    updateNextLabel(cmds.length);
+  });
+  function quickCopy(mode) {
+    const name = norm(qName.value);
+    if (!name || name.includes('$')) return toast('Enter a character name first');
+    const { links } = currentBuild();
+    if (!links.length) return toast('Select at least one image');
+    const cmds = buildCommands(name, links, Object.assign({}, settings, { mode }));
+    const i = nextIdx % cmds.length;
+    copyText(cmds[i]);
+    toast(`${mode === 'compact' ? 'Compact' : 'Spaced'} ${cmds.length > 1 ? `batch ${i + 1}/${cmds.length}` : 'command'} copied ✔`);
+    nextIdx = (i + 1) % cmds.length;
+    updateNextLabel(cmds.length);
+  }
+  $('qCompact').addEventListener('click', () => quickCopy('compact'));
+  $('qSpaced').addEventListener('click', () => quickCopy('spaced'));
+  $('qLinks').addEventListener('click', () => {
+    const { links } = currentBuild();
+    if (!links.length) return toast('Nothing selected');
+    copyText(links.map(l => l.url).join('\n')); toast(`Copied ${links.length} link(s) ✔`);
+  });
+  $('copyLinks').addEventListener('click', () => {
+    const { links } = currentBuild();
+    if (!links.length) return toast('Nothing selected');
+    copyText(links.map(l => l.url).join('\n')); toast(`Copied ${links.length} link(s) ✔`);
+  });
+  $('clearExtra').addEventListener('click', () => { extraLinks.value = ''; refreshBuild(); saveDraft(); });
+
+  /* ---------------- tools tab ---------------- */
+  let op = 'remove', picks = [], swapIdx = 0, pickSource = [];
+  function toolCmd() {
+    const name = norm($('tName').value);
+    if (!name || name.includes('$')) return null;
+    const S = settings.mode === 'spaced' ? ' $ ' : '$';
+    const pos = parseInt($('tPos').value, 10);
+    if (op === 'remove')    return (pos >= 1 && pos <= 100) ? `$ai remove ${name}${S}${pos}` : null;
+    if (op === 'removeall') return `$ai removeall ${name}`;
+    if (op === 'arrange') {
+      const nums = $('tOrder').value.split(/[\s$,]+/).filter(Boolean).map(Number);
+      if (!nums.length || nums.some(x => !Number.isInteger(x) || x < 1 || x > 100) || new Set(nums).size !== nums.length) return null;
+      return `$ai arrange ${name}${S}${nums.join(S)}`;
+    }
+    return null;
+  }
+  function renderPickGrid() {
+    pickSource = archive.filter(a => sel.has(a.url));
+    setHTML($('tPickGrid'), pickSource.length ? pickSource.map((a, i) => {
+      const idx = picks.indexOf(a.url);
+      return `<div class="pick${idx >= 0 ? ' on' : ''}" data-pick="${i}"><img src="${esc(a.thumb || a.url)}" loading="lazy" alt=""><span class="pnum">${idx >= 0 ? (idx + 1) : '+'}</span></div>`;
+    }).join('') : '<div class="hint">No selected images — select some in the Images tab.</div>');
+    $('tPickCount').textContent = picks.length ? `· ${picks.length} picked` : '';
+  }
+  function swapCmds() {
+    const name = norm($('tName').value);
+    if (!name || name.includes('$')) return [];
+    const S = settings.mode === 'spaced' ? ' $ ' : '$';
+    const positions = $('tPos').value.split(/[\s$,]+/).filter(Boolean).map(Number);
+    if (!positions.length || positions.some(x => !Number.isInteger(x) || x < 1 || x > 100) || new Set(positions).size !== positions.length) return [];
+    let repl = [];
+    if (picks.length) repl = picks.slice();
+    else { const n = normalizeLink($('tLink').value); if (n) repl = [n.url]; }
+    if (!repl.length || positions.length !== repl.length) return [];
+    return positions.map((p, i) => `$ai swap ${name}${S}${p}${S}${repl[i]}`);
+  }
+  function refreshTools() {
+    $('tPosWrap').hidden   = !(op === 'remove' || op === 'swap');
+    $('tLinkWrap').hidden  = op !== 'swap';
+    $('tPickWrap').hidden  = op !== 'swap';
+    $('tOrderWrap').hidden = op !== 'arrange';
+    $('tPosLbl').textContent = op === 'swap' ? 'Position(s) (1–100)' : 'Position (1–100)';
+    $('tPos').placeholder = op === 'swap' ? 'e.g. 3 or 3 7 12' : 'e.g. 3';
+    if (op === 'swap') {
+      const selSet = new Set(archive.filter(a => sel.has(a.url)).map(a => a.url));
+      picks = picks.filter(u => selSet.has(u));
+      renderPickGrid();
+      const cmds = swapCmds();
+      $('tPreview').textContent = cmds.length ? cmds[0] + (cmds.length > 1 ? `\n… +${cmds.length - 1} more swap(s)` : '') : 'Enter position(s) + a link, or pick the same number of selected images.';
+      $('tCopyRow').hidden = true; $('tSwapRow').hidden = false;
+      $('tSwapAll').disabled = !cmds.length; $('tSwapNext').disabled = !cmds.length;
+      $('tSwapNext').textContent = cmds.length ? `Next ${Math.min(swapIdx + 1, cmds.length)}/${cmds.length}` : 'Next';
+    } else {
+      $('tPreview').textContent = toolCmd() || 'Fill the fields to build the command.';
+      $('tCopyRow').hidden = false; $('tSwapRow').hidden = true;
+    }
+  }
+  $('opSeg').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+    op = b.dataset.op; swapIdx = 0;
+    $('opSeg').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    refreshTools();
+  }));
+  $('tName').addEventListener('input', () => { swapIdx = 0; refreshTools(); });
+  $('tPos').addEventListener('input', () => { swapIdx = 0; refreshTools(); });
+  $('tOrder').addEventListener('input', refreshTools);
+  $('tLink').addEventListener('input', () => { picks = []; swapIdx = 0; refreshTools(); });
+  $('tPickGrid').addEventListener('click', e => {
+    const c = e.target.closest('.pick'); if (!c) return;
+    const it = pickSource[+c.dataset.pick]; if (!it) return;
+    const i = picks.indexOf(it.url);
+    if (i >= 0) picks.splice(i, 1); else picks.push(it.url);
+    $('tLink').value = ''; swapIdx = 0;
+    refreshTools();
+  });
+  $('tCopy').addEventListener('click', () => { const c = toolCmd(); if (!c) return toast('Invalid fields'); copyText(c); toast('Copied ✔'); });
+  $('tSwapAll').addEventListener('click', () => {
+    const cmds = swapCmds(); if (!cmds.length) return toast('Invalid fields');
+    copyText(cmds.join('\n')); toast(`${cmds.length} swap(s) copied ✔`);
+  });
+  $('tSwapNext').addEventListener('click', () => {
+    const cmds = swapCmds(); if (!cmds.length) return;
+    const i = swapIdx % cmds.length;
+    copyText(cmds[i]);
+    toast(`Swap ${i + 1}/${cmds.length} copied ✔`);
+    swapIdx = (i + 1) % cmds.length;
+    refreshTools();
+  });
+
+  /* ---------------- search tab ---------------- */
+  let searchMode = 'tag';
+  const ph = { tag: 'e.g. mudaebot', user: 'e.g. DiscordGoodPics', album: 'album id or URL', gallery: 'post id/slug or URL' };
+  $('searchMode').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+    searchMode = b.dataset.sm;
+    $('searchMode').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    $('searchInput').placeholder = ph[searchMode];
+  }));
+  function doSearch() {
+    let v = norm($('searchInput').value);
+    if (!v) return toast('Type something first');
+    let url;
+    if (/^https?:\/\//i.test(v)) url = v;
+    else {
+      v = v.replace(/^https?:\/\/(www\.)?imgur\.com\//i, '');
+      if (searchMode === 'tag')         url = 'https://imgur.com/t/' + encodeURIComponent(v.replace(/^#/, '').replace(/^t\//, ''));
+      else if (searchMode === 'user')   url = 'https://imgur.com/user/' + encodeURIComponent(v.replace(/^@/, '').replace(/^u\//, '').replace(/^user\//, ''));
+      else if (searchMode === 'album')  url = 'https://imgur.com/a/' + encodeURIComponent(v.replace(/^a\//, ''));
+      else                              url = 'https://imgur.com/gallery/' + encodeURIComponent(v.replace(/^gallery\//, ''));
+    }
+    location.assign(url);
+  }
+  $('searchGo').addEventListener('click', doSearch);
+  $('searchInput').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+
+  /* ---------------- settings tab ---------------- */
+  sh.querySelectorAll('.step button[data-scale]').forEach(b => b.addEventListener('click', () => {
+    settings.uiScale = Math.round(Math.min(2.5, Math.max(0.8, settings.uiScale + (+b.dataset.scale) * 0.1)) * 10) / 10;
+    saveSettings(); applyScale();
+  }));
+  $('searchToggle').checked = !!settings.searchHelper;
+  $('searchToggle').addEventListener('change', e => {
+    settings.searchHelper = e.target.checked; saveSettings();
+    refreshSearchTab(); refresh();
+    toast(settings.searchHelper ? 'Search helper on — button shows across Imgur' : 'Search helper off');
+  });
+
+  /* init */
+  switchTab(activeTab);
+  updateCounts(); refreshBuild(); refreshTools(); updateScanUI(); applyScale(); refreshSearchTab();
+  ui = { updateCounts, renderIfVisible, refreshBuild, updateScanUI, closeSheet, applyScale, refreshSearchTab };
+}
+
+/* ---------------- activation: UI vs scanner are independent ---------------- */
+let uiMounted = false, scanning = false, mo = null, scanTimer = null, safetyTimer = null, spinnerSheet = null;
+const scheduleScan = () => {
+  if (scanTimer || scanPaused || !scanning) return;
+  scanTimer = setTimeout(() => { scanTimer = null; if (scanning && !scanPaused) scanIntoArchive(); }, 350);
+};
+function addSpinner() {
+  if (!IS_IMGUR || spinnerSheet) return;
+  try {
+    spinnerSheet = new CSSStyleSheet();
+    spinnerSheet.replaceSync('.UploadSpinner-contentWrapper{display:none!important}');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, spinnerSheet];
+  } catch (e) { spinnerSheet = null; }
+}
+function removeSpinner() {
+  if (!spinnerSheet) return;
+  try { document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== spinnerSheet); } catch (e) {}
+  spinnerSheet = null;
+}
+function startScanner() {
+  if (scanning) return; scanning = true;
+  addSpinner();
+  window.addEventListener('scroll', scheduleScan, { passive: true });
+  try {
+    mo = new MutationObserver(scheduleScan);
+    mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'srcset', 'poster', 'data-src'] });
+  } catch (e) {}
+  safetyTimer = setInterval(scheduleScan, 2500);
+  if (!scanPaused) scanIntoArchive();
+}
+function stopScanner() {
+  if (!scanning) return; scanning = false;
+  if (mo) { mo.disconnect(); mo = null; }
+  window.removeEventListener('scroll', scheduleScan);
+  if (safetyTimer) { clearInterval(safetyTimer); safetyTimer = null; }
+  if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+  removeSpinner();
+}
+function mountUI() {
+  if (uiMounted) return; uiMounted = true;
+  if (!ui) buildUI();
+  document.body.appendChild(hostEl);
+  ui.applyScale(); ui.refreshSearchTab(); ui.updateScanUI(); ui.updateCounts(); ui.renderIfVisible();
+}
+function unmountUI() {
+  if (!uiMounted) return; uiMounted = false;
+  if (ui) ui.closeSheet();
+  if (hostEl) hostEl.remove();
+}
+function wantUI() { return scannerPage() || (IS_IMGUR && settings.searchHelper); }
+function refresh() {
+  const wu = wantUI(), ws = scannerPage();
+  if (wu && !uiMounted) mountUI();
+  if (!wu && uiMounted) { stopScanner(); unmountUI(); }
+  if (ws && uiMounted && !scanning) startScanner();
+  if (!ws && scanning) stopScanner();
+  if (uiMounted) { ui.refreshSearchTab(); ui.updateScanUI(); }
+}
+setInterval(refresh, 600);
+window.addEventListener('popstate', () => setTimeout(refresh, 80));
+refresh();
+
+/* ---------------- cross-tab sync ---------------- */
+if (typeof GM_addValueChangeListener === 'function') {
+  try {
+    GM_addValueChangeListener('mai_archive', (k, o, v) => { archive = v || []; if (ui) { ui.updateCounts(); ui.renderIfVisible(); ui.refreshBuild(); } });
+    GM_addValueChangeListener('mai_sel', (k, o, v) => { sel = new Set(v || []); if (ui) { ui.updateCounts(); ui.renderIfVisible(); ui.refreshBuild(); } });
+  } catch (e) {}
+}
+})();
